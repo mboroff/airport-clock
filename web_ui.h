@@ -76,28 +76,36 @@ h3{margin:4px 0 8px;font-size:16px}.kv{font-size:14px;color:var(--m);line-height
 
 <script>
 const $=id=>document.getElementById(id);
-let S={},t0=0,lastType=0,zonesLoaded=false,sendT=0;
+let S={},t0=0,lastType=0,sendT=0,listSig='';
 async function api(path,body){const o=body?{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(body)}:{};const r=await fetch(path,o);return r.json();}
 const p2=n=>String(n).padStart(2,'0');
 const hms=ms=>{const d=new Date(ms);return p2(d.getUTCHours())+':'+p2(d.getUTCMinutes())+':'+p2(d.getUTCSeconds())};
 const ymd=ms=>{const d=new Date(ms);return['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][d.getUTCDay()]+'  '+d.getUTCFullYear()+'-'+p2(d.getUTCMonth()+1)+'-'+p2(d.getUTCDate())};
-const offs=o=>{const a=Math.abs(o);return'UTC'+(o<0?'-':'+')+p2(Math.floor(a/3600))+':'+p2(Math.floor(a%3600/60))};
+const offs=o=>{const a=Math.abs(o);return'UTC'+(o<0?'-':'+')+p2(Math.floor(a/3600))+':'+p2(Math.floor(a%3600/60))+(a%60?':'+p2(a%60):'')};
+const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const noAccents=s=>s.normalize('NFD').replace(/[\u0300-\u036f]/g,'');
 function tick(){
-  if(!S.set){$('lt').textContent='--:--:--';$('ut').textContent='--:--:--';return;}
-  const now=S.utcms+(performance.now()-t0),l=now+(S.have?S.off:0)*1000;
+  if(!S.set){$('lt').textContent='--:--:--';$('ut').textContent='--:--:--';$('ld').textContent='';$('ud').textContent='';return;}
+  const now=S.utcms+(performance.now()-t0),l=now+(S.zone?S.off:0)*1000;
   $('ut').textContent=hms(now);$('ud').textContent=ymd(now);
-  if(S.have){$('lt').textContent=hms(l);$('ld').textContent=ymd(l);}
+  // No zone file: show dashes, never a fake local time equal to UTC.
+  if(S.zone){$('lt').textContent=hms(l);$('ld').textContent=ymd(l);}
+  else{$('lt').textContent='--:--:--';$('ld').textContent=S.have?'time zone file missing':'';}
 }
 function render(){
-  $('conn').textContent='live \u2022 time from '+(S.src||'--');
+  $('conn').textContent='live \u2022 time from '+(S.src||'--')+(S.syncing?' \u2022 syncing time...':'');
   if(S.have){
     $('h1').textContent=S.iata+'  '+(S.icao||'----')+'  '+S.name;
     $('h2').textContent=S.city+', '+S.cc+'   '+S.tz;
-    $('li').textContent=S.abbr+'  '+offs(S.off)+(S.dst?'  DST':'');
+    $('li').textContent=S.zone?(S.abbr+'  '+offs(S.off)+(S.dst?'  DST':'')+(S.beyond?'  TZ data ended - DST may be wrong':'')):'no time zone file';
   }
   if(document.activeElement!==$('q')&&Date.now()-lastType>1500&&$('q').value!==S.input)$('q').value=S.input;
   $('smsg').textContent=S.status||'';
+  // Only rebuild the result buttons when they actually changed, so a tap
+  // cannot land on a button that the 600 ms poll just replaced.
+  const sig=JSON.stringify([S.showlist?1:0,S.list||[],S.extra||0]);
+  if(sig===listSig)return;
+  listSig=sig;
   const L=$('list');L.textContent='';
   if(S.showlist&&S.list){
     S.list.forEach((it,i)=>{const b=document.createElement('button');const c=document.createElement('b');c.textContent=it[0];b.appendChild(c);b.appendChild(document.createTextNode('  '+it[1]));b.onclick=()=>act('pick',{i:i});L.appendChild(b);});
@@ -115,8 +123,8 @@ $('clr').onclick=()=>{$('q').value='';act('clear');};
 async function flush(){clearTimeout(sendT);try{await api('/api/input',{text:noAccents($('q').value)});}catch(e){}}
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('nav button,section').forEach(x=>x.classList.remove('on'));b.classList.add('on');$(b.dataset.t).classList.add('on');
-  if(b.dataset.t==='edit'&&!zonesLoaded)loadZones();if(b.dataset.t==='time')loadInfo();});
-async function loadZones(){try{const z=await api('/api/zones');const dl=$('zl');z.forEach(n=>{const o=document.createElement('option');o.value=n;dl.appendChild(o);});zonesLoaded=true;}catch(e){}}
+  if(b.dataset.t==='edit')loadZones();if(b.dataset.t==='time')loadInfo();});
+async function loadZones(){try{const z=await api('/api/zones');const dl=$('zl');dl.textContent='';z.forEach(n=>{const o=document.createElement('option');o.value=n;dl.appendChild(o);});}catch(e){}}
 $('eload').onclick=async()=>{
   const c=$('e_iata').value.toUpperCase();if(c.length<3){$('emsg').textContent='Type a 3-letter code first';return;}
   const r=await api('/api/lookup?code='+encodeURIComponent(c));
@@ -131,12 +139,12 @@ $('asave').onclick=async()=>{try{const r=await api('/api/alias',{key:noAccents($
 const when=e=>e?new Date(e*1000).toISOString().replace('T',' ').slice(0,19)+' UTC':'never';
 async function loadInfo(){
   try{const r=await api('/api/info');
-   $('tinfo').innerHTML='Time source: <b>'+r.src+'</b><br>Battery clock (RTC): <b>'+(r.rtc?(r.rtcvalid?'OK':'needs setting'):'not found')+'</b>'+(r.rtc?' &nbsp; '+r.temp+' \u00b0C':'')+'<br>Last internet sync: <b>'+when(r.lastntp)+'</b><br>Last phone connection: <b>'+when(r.lastphone)+'</b>';
-   $('ainfo').innerHTML='Airports: <b>'+r.airports+'</b><br>Time zone rules: <b>'+r.tzdata+'</b><br>Data built: <b>'+r.built+'</b><br>Your entries: <b>'+r.users+' airports, '+r.aliases+' names</b><br>This clock\u2019s Wi-Fi: <b>'+r.apssid+'</b><br>Software: <b>'+r.ver+'</b>';
+   $('tinfo').innerHTML='Time source: <b>'+esc(r.src)+'</b><br>Battery clock (RTC): <b>'+(r.rtc?(r.rtcvalid?'OK':'needs setting'):'not found')+'</b>'+(r.rtc?' &nbsp; '+esc(r.temp)+' \u00b0C':'')+'<br>Last internet sync: <b>'+when(r.lastntp)+'</b><br>Last phone connection: <b>'+when(r.lastphone)+'</b>';
+   $('ainfo').innerHTML='Airports: <b>'+esc(r.airports)+'</b><br>Time zone rules: <b>'+esc(r.tzdata)+'</b><br>Data built: <b>'+esc(r.built)+'</b><br>Your entries: <b>'+esc(r.users)+' airports, '+esc(r.aliases)+' names</b><br>This clock\u2019s Wi-Fi: <b>'+esc(r.apssid)+'</b><br>Software: <b>'+esc(r.ver)+'</b>';
    if(r.ssid&&!$('w_ssid').value)$('w_ssid').value=r.ssid;}catch(e){}
 }
 $('tset').onclick=async()=>{try{const r=await api('/api/settime',{epoch:Math.round(Date.now()/1000)});$('tmsg').textContent=r.msg;loadInfo();}catch(e){$('tmsg').textContent='No answer from the clock';}};
-$('scan').onclick=async()=>{$('nets').textContent='Scanning...';try{const n=await api('/api/scan');$('nets').textContent='';n.forEach(x=>{const d=document.createElement('div');d.className='net';d.textContent=x[0]+'   ('+x[1]+' dBm)';d.onclick=()=>{$('w_ssid').value=x[0];};$('nets').appendChild(d);});if(!n.length)$('nets').textContent='No networks found';}catch(e){$('nets').textContent='Scan failed';}};
+$('scan').onclick=async()=>{$('nets').textContent='Scanning...';try{let n=null;for(let i=0;i<30;i++){const r=await api('/api/scan');if(Array.isArray(r)){n=r;break;}await new Promise(res=>setTimeout(res,700));}if(!n)throw 0;$('nets').textContent='';n.forEach(x=>{const d=document.createElement('div');d.className='net';d.textContent=x[0]+'   ('+x[1]+' dBm)';d.onclick=()=>{$('w_ssid').value=x[0];};$('nets').appendChild(d);});if(!n.length)$('nets').textContent='No networks found';}catch(e){$('nets').textContent='Scan failed';}};
 async function wifi(sync){try{const r=await api('/api/wifi',{ssid:$('w_ssid').value,pass:$('w_pass').value,sync:sync?'1':'0'});$('wmsg').textContent=r.msg;}catch(e){$('wmsg').textContent='No answer from the clock';}}
 $('wsave').onclick=()=>wifi(false);$('wsync').onclick=()=>wifi(true);
 setInterval(tick,200);poll();

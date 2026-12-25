@@ -28,6 +28,16 @@
 #include "ac_core.h"
 #include "ac_user.h"
 #include "web_ui.h"
+// configTime() leaves the SNTP service running, re-syncing hourly on any later
+// Wi-Fi connection without updating the RTC or the time-source tag. We stop it
+// after each sync; the header name differs between ESP32 Arduino core versions.
+#if __has_include(<lwip/apps/sntp.h>)
+#include <lwip/apps/sntp.h>
+#define AC_HAVE_SNTP_STOP 1
+#elif __has_include(<esp_sntp.h>)
+#include <esp_sntp.h>
+#define AC_HAVE_ESP_SNTP_STOP 1
+#endif
 
 #define ENABLE_QR 1        // draw a Wi-Fi QR code on the PHONE screen. If it will not compile, set this to 0.
 #define SW_VERSION "V2"
@@ -35,6 +45,7 @@
 #define DISPLAY_ROTATION       1
 #define TOUCH_OFFSET_ROTATION  6   // 6 mirrors touch X-axis to match MADCTL_VAL 0xA8 (try 4 if Y is flipped)
 #define MADCTL_VAL             0xA8
+#define CAL_KEY  ((DISPLAY_ROTATION << 16) | (TOUCH_OFFSET_ROTATION << 8) | MADCTL_VAL)  // saved touch cal is only valid for this exact geometry
 
 #define LGFX_USE_V1
 #include <LovyanGFX.hpp>
@@ -118,12 +129,12 @@ using ac::OFF_IATA; using ac::OFF_ICAO; using ac::WDAY;
 #define C_NAME    0x000F
 
 
-static void apStart();
+static bool apStart();
 static void apStop();
 static void drawAll();
 static void drawPhoneScreen();
 static void phoneToggle();
-static bool syncSaved();
+static bool startSyncSaved();   // start async NTP sync; serviceNtp() in loop() drives it
 static void setStatus(const char *m, uint32_t ms);
 
 // ---------------------------------------------------------------- SD data
@@ -141,17 +152,26 @@ static bool initSD() {
   pinMode(SD_CS_PIN, OUTPUT); digitalWrite(SD_CS_PIN, HIGH);
   SPI.begin(18, 19, 23, SD_CS_PIN);
   bool ok = SD.begin(SD_CS_PIN, SPI, 10000000, "/sd", 12);
-  if (!ok) { delay(200); ok = SD.begin(SD_CS_PIN, SPI, 4000000, "/sd", 12); }
-  if (!ok) { Serial.println("[SD] card not found"); return false; }
+  if (!ok) { SD.end(); delay(200); ok = SD.begin(SD_CS_PIN, SPI, 4000000, "/sd", 12); }
+  if (!ok) { SD.end(); Serial.println("[SD] card not found"); return false; }
   if (SD.exists("/ac/iata.dat")) strcpy(base, "/ac"); else if (SD.exists("/iata.dat")) strcpy(base, ""); else strcpy(base, "/ac");
   char p[64];
   snprintf(p, sizeof p, "%s/iata.dat", base);  fIata = SD.open(p, FILE_READ);
   snprintf(p, sizeof p, "%s/icao.dat", base);  fIcao = SD.open(p, FILE_READ);
   snprintf(p, sizeof p, "%s/names.idx", base); fNames = SD.open(p, FILE_READ);
-  if (!fIata || !fIcao || !fNames) { Serial.println("[SD] data files missing"); return false; }
+  if (!fIata || !fIcao || !fNames) {
+    // Close whatever did open and unmount, so the retry loop in setup() does not
+    // leak file handles until no further attempt can ever succeed.
+    if (fIata) fIata.close(); if (fIcao) fIcao.close(); if (fNames) fNames.close();
+    SD.end();
+    Serial.println("[SD] data files missing"); return false;
+  }
+  if (fIata.size() % REC_LEN || fIcao.size() % REC_LEN || fNames.size() % IDX_LEN)
+    Serial.println("[SD] WARNING: a data file size is not a whole number of records (truncated copy?)");
   nIata = fIata.size() / REC_LEN; nIcao = fIcao.size() / REC_LEN; nNames = fNames.size() / IDX_LEN;
   Serial.printf("[SD] ready: %u airports, %u icao, %u name keys (folder '%s')\n", (unsigned)nIata, (unsigned)nIcao, (unsigned)nNames, base[0] ? base : "/");
-  sdReady = nIata > 0;
+  sdReady = nIata > 0 && nIcao > 0 && nNames > 0;
+  if (!sdReady) { fIata.close(); fIcao.close(); fNames.close(); SD.end(); }
   return sdReady;
 }
 
@@ -160,23 +180,28 @@ static uint8_t *zoneBuf = nullptr;
 static char zoneName[40] = "";
 static Zone zone;
 static bool loadZone(const char *name) {
-  if (zoneBuf && !strcmp(name, zoneName) && zone.ok) return true;
+  if (zoneBuf && !strcmp(name, zoneName) && zone.ok) return true;   // cached zone keeps working if the card goes away
+  if (!sdReady) return false;
   if (zoneBuf) { free(zoneBuf); zoneBuf = nullptr; }
   zoneName[0] = 0; zone = Zone();
   char path[96]; snprintf(path, sizeof path, "%s/zones/%s", base, name);
   File f = SD.open(path, FILE_READ);
   if (!f) { Serial.printf("[ZONE] cannot open %s\n", path); return false; }
   size_t len = f.size();
-  zoneBuf = (uint8_t *)malloc(len);
+  zoneBuf = (uint8_t *)malloc(len ? len : 1);
   if (!zoneBuf) { f.close(); return false; }
-  f.read(zoneBuf, len); f.close();
+  size_t got = f.read(zoneBuf, len); f.close();
+  if (got != len) {   // never parse a partly-read (partly uninitialized) buffer
+    Serial.printf("[ZONE] short read on %s (%u of %u bytes)\n", path, (unsigned)got, (unsigned)len);
+    free(zoneBuf); zoneBuf = nullptr; return false;
+  }
   if (!ac::zoneParse(zoneBuf, len, zone)) { Serial.printf("[ZONE] bad file %s\n", path); return false; }
-  strncpy(zoneName, name, sizeof zoneName - 1);
+  strncpy(zoneName, name, sizeof zoneName - 1); zoneName[sizeof zoneName - 1] = 0;
   return true;
 }
 
 static int64_t utcNow() { struct timeval tv; gettimeofday(&tv, nullptr); return tv.tv_sec; }
-static bool clockIsSet() { return utcNow() > 1700000000LL; }
+static bool clockIsSet() { return utcNow() > ac::EPOCH_MIN_SET; }
 static void setUtc(int64_t t) { struct timeval tv; tv.tv_sec = (time_t)t; tv.tv_usec = 0; settimeofday(&tv, nullptr); }
 
 // ---------------------------------------------------------------- DS3231 RTC (I2C, address 0x68)
@@ -185,10 +210,13 @@ static void setUtc(int64_t t) { struct timeval tv; tv.tv_sec = (time_t)t; tv.tv_
 #define RTC_SCL  26
 #define RTC_ADDR 0x68
 static bool rtcPresent = false, rtcValid = false, srcDirty = false;
+static bool ntpBusy = false;               // NTP sync in progress: web reads OK, web writes refused
+static bool scanRunning = false;           // async Wi-Fi scan in progress (see hScan)
 static char timeSrc[6] = "----";                     // where the clock last got its time: RTC, NTP, MAN
 static void setTimeSrc(const char *s) { if (strcmp(timeSrc, s)) { strncpy(timeSrc, s, 5); timeSrc[5] = 0; srcDirty = true; } }
 static uint8_t bcd2bin(uint8_t v) { return (v >> 4) * 10 + (v & 15); }
 static uint8_t bin2bcd(uint8_t v) { return ((v / 10) << 4) | (v % 10); }
+static bool bcdOk(uint8_t v) { return (v & 15) <= 9 && (v >> 4) <= 9; }   // both nibbles decimal digits
 static bool rtcReadRegs(uint8_t reg, uint8_t *buf, uint8_t n) {
   Wire.beginTransmission(RTC_ADDR); Wire.write(reg);
   if (Wire.endTransmission(false) != 0) return false;
@@ -204,16 +232,29 @@ static bool rtcWriteRegs(uint8_t reg, const uint8_t *buf, uint8_t n) {
 static bool rtcGet(int64_t &t, bool &osf) {          // osf = oscillator-stop flag (time not trustworthy)
   uint8_t b[7], st;
   if (!rtcReadRegs(0x00, b, 7) || !rtcReadRegs(0x0F, &st, 1)) return false;
-  int sec = bcd2bin(b[0] & 0x7F), mi = bcd2bin(b[1] & 0x7F), h;
-  if (b[2] & 0x40) { h = bcd2bin(b[2] & 0x1F); h = (b[2] & 0x20) ? (h % 12) + 12 : h % 12; }
-  else h = bcd2bin(b[2] & 0x3F);
-  int d = bcd2bin(b[4] & 0x3F), mo = bcd2bin(b[5] & 0x1F), y = 2000 + bcd2bin(b[6]);
   osf = (st & 0x80) != 0;
-  if (mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+  // Reject non-BCD register contents (flat battery, wiring glitch) instead of
+  // converting them into a plausible-looking wrong time.
+  if (!bcdOk(b[0] & 0x7F) || !bcdOk(b[1] & 0x7F) || !bcdOk(b[4] & 0x3F) || !bcdOk(b[5] & 0x1F) || !bcdOk(b[6])) return false;
+  int sec = bcd2bin(b[0] & 0x7F), mi = bcd2bin(b[1] & 0x7F), h;
+  if (b[2] & 0x40) {
+    if (!bcdOk(b[2] & 0x1F)) return false;
+    int h12 = bcd2bin(b[2] & 0x1F);
+    if (h12 < 1 || h12 > 12) return false;
+    h = (b[2] & 0x20) ? (h12 % 12) + 12 : h12 % 12;
+  } else {
+    if (!bcdOk(b[2] & 0x3F)) return false;
+    h = bcd2bin(b[2] & 0x3F);
+  }
+  int d = bcd2bin(b[4] & 0x3F), mo = bcd2bin(b[5] & 0x1F), y = 2000 + bcd2bin(b[6]);
+  if (!ac::validCivil(y, mo, d, h, mi, sec)) return false;   // Feb 31, 24:00, 60 seconds, ...
   t = ac::epochFromCivil(y, mo, d, h, mi, sec);
   return true;
 }
 static bool rtcSet(int64_t t) {
+  // The DS3231 year register holds 2000-2099; refuse anything outside it rather than
+  // writing invalid BCD (2100 would encode as 0xA0 and read back as 2000).
+  if (t < 946684800LL || t > ac::EPOCH_MAX_RTC) return false;
   int64_t days = t / 86400; int sod = (int)(t % 86400);
   int y; unsigned m, d; ac::civilFromDays(days, y, m, d);
   int wd = (int)((days + 4) % 7);                    // 0 = Sunday
@@ -237,13 +278,25 @@ static bool rtcSyncSystem() {
   setUtc(t1);
   return true;
 }
-// Write the system clock into the RTC, starting exactly on a system second so the two agree.
+// Queue a write of the system clock into the RTC at the next system second boundary,
+// so the two agree, without blocking the caller (web handler, NTP sync) for up to a
+// second waiting for that boundary. loop() services the queue; powering off within
+// that second is the only way the write is lost.
+static bool rtcStorePending = false;
+static char rtcStoreSrc[6] = "";
+static int64_t rtcStoreAfter = 0;
 static void rtcStore(const char *src) {
   setTimeSrc(src);
   if (!rtcPresent || !clockIsSet()) return;
-  uint32_t start = millis(); int64_t s0 = utcNow();
-  while (utcNow() == s0 && millis() - start < 1100) delay(1);
-  if (rtcSet(utcNow())) { rtcValid = true; Serial.printf("[RTC] set from %s\n", src); }
+  strncpy(rtcStoreSrc, src, sizeof rtcStoreSrc - 1); rtcStoreSrc[sizeof rtcStoreSrc - 1] = 0;
+  rtcStoreAfter = utcNow();
+  rtcStorePending = true;
+}
+static void serviceRtcStore() {
+  if (ntpBusy) return;   // system clock is zeroed mid-sync; write once it settles
+  if (!rtcStorePending || utcNow() == rtcStoreAfter) return;
+  rtcStorePending = false;
+  if (rtcSet(utcNow())) { rtcValid = true; Serial.printf("[RTC] set from %s\n", rtcStoreSrc); }
   else Serial.println("[RTC] write failed");
 }
 static void rtcInit() {
@@ -252,7 +305,7 @@ static void rtcInit() {
   if (!rtcPresent) { Serial.println("[RTC] DS3231 not found at 0x68 (check SDA=25, SCL=26, 3V3, GND)"); return; }
   int64_t t; bool osf;
   if (!rtcGet(t, osf)) { Serial.println("[RTC] found, but reading it failed"); return; }
-  rtcValid = !osf && t > 1700000000LL;
+  rtcValid = !osf && t > ac::EPOCH_MIN_SET;
   Serial.printf("[RTC] found. Time valid: %s\n", rtcValid ? "yes" : (osf ? "NO (oscillator stopped - battery was missing or flat)" : "NO (looks unset)"));
   if (rtcValid && rtcSyncSystem()) setTimeSrc("RTC");
 }
@@ -276,29 +329,77 @@ static void wifiStaDone() {
   if (apOn) WiFi.disconnect(false, true);                  // keep the phone link, drop the router connection
   else { WiFi.disconnect(true, true); WiFi.mode(WIFI_OFF); }
 }
-static bool syncNtp(const char *ssid, const char *pass) {
-  if (!ssid || !ssid[0]) { Serial.println("[WiFi] no network saved"); return false; }
-  Serial.printf("[WiFi] connecting to \"%s\" ", ssid);
-  WiFi.mode(apOn ? WIFI_AP_STA : WIFI_STA); WiFi.begin(ssid, pass);
-  uint32_t t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) { delay(500); Serial.print("."); }
-  Serial.println();
-  if (WiFi.status() != WL_CONNECTED) { Serial.println("[WiFi] FAILED"); wifiStaDone(); return false; }
-  int64_t savedT = utcNow();
-  setUtc(0);                                        // so clockIsSet() turns true only when NTP really answers
-  configTime(0, 0, "pool.ntp.org", "time.nist.gov", "time.google.com");
-  t0 = millis();
-  while (!clockIsSet() && millis() - t0 < 15000) delay(250);
-  bool ok = clockIsSet();
-  if (!ok && savedT > 1700000000LL) setUtc(savedT);   // NTP failed: keep the RTC-derived time
+// Async NTP sync: startNtp() kicks it off, serviceNtp() (called every loop pass)
+// drives it. Touch, TFT clock, keypad search and the phone page all stay live;
+// only time/entry/Wi-Fi changes are refused while ntpBusy. The result is left in
+// ntpResultPending/ntpResultOk for loop() to announce.
+enum NtpState { NTP_IDLE, NTP_CONNECTING, NTP_WAITING };
+static NtpState ntpState = NTP_IDLE;
+static uint32_t ntpPhaseStartMs = 0, ntpLastDotMs = 0;
+static int64_t ntpSavedT = 0;
+static bool ntpResultPending = false, ntpResultOk = false;
+
+// What the screens should show: while waiting for NTP the system clock is zeroed
+// (so its arrival is unambiguous), but the RTC-derived estimate keeps ticking.
+static int64_t displayNow() {
+  if (ntpState == NTP_WAITING && ntpSavedT > ac::EPOCH_MIN_SET)
+    return ntpSavedT + (int64_t)((millis() - ntpPhaseStartMs) / 1000);
+  return utcNow();
+}
+static void stopSntp() {
+#if defined(AC_HAVE_SNTP_STOP)
+  if (sntp_enabled()) sntp_stop();
+#elif defined(AC_HAVE_ESP_SNTP_STOP)
+  esp_sntp_stop();
+#endif
+}
+static void finishNtp(bool ok) {
+  stopSntp();          // one sync per request; no silent hourly re-syncs later
   wifiStaDone();
+  ntpState = NTP_IDLE; ntpBusy = false;
   Serial.println(ok ? "[NTP] OK" : "[NTP] FAILED");
   if (ok) { prefs.putULong("lastntp", (uint32_t)utcNow()); rtcStore("NTP"); }
-  return ok;
+  ntpResultOk = ok; ntpResultPending = true;
 }
-static bool syncSaved() {
-  String s = prefs.getString("ssid", ""), p = prefs.getString("wpass", "");
-  return syncNtp(s.c_str(), p.c_str());
+static bool startNtp(const char *ssid, const char *pass) {
+  if (!ssid || !ssid[0]) { Serial.println("[WiFi] no network saved"); return false; }
+  if (ntpBusy) return false;
+  ntpBusy = true;
+  if (scanRunning) { WiFi.scanDelete(); scanRunning = false; }   // a scan and a connect fight over the radio
+  Serial.printf("[WiFi] connecting to \"%s\" ", ssid);
+  WiFi.mode(apOn ? WIFI_AP_STA : WIFI_STA); WiFi.begin(ssid, pass);
+  ntpState = NTP_CONNECTING;
+  ntpPhaseStartMs = ntpLastDotMs = millis();
+  return true;
+}
+static void serviceNtp() {
+  if (ntpState == NTP_CONNECTING) {
+    if (WiFi.status() == WL_CONNECTED) {
+      Serial.println();
+      ntpSavedT = utcNow();
+      setUtc(0);                                        // so clockIsSet() turns true only when NTP really answers
+      configTime(0, 0, "pool.ntp.org", "time.nist.gov", "time.google.com");
+      ntpState = NTP_WAITING;
+      ntpPhaseStartMs = millis();
+    } else if (millis() - ntpPhaseStartMs >= 20000) {
+      Serial.println(); Serial.println("[WiFi] FAILED");
+      finishNtp(false);
+    } else if (millis() - ntpLastDotMs >= 500) {
+      ntpLastDotMs = millis(); Serial.print(".");
+    }
+  } else if (ntpState == NTP_WAITING) {
+    if (clockIsSet()) {
+      finishNtp(true);
+    } else if (millis() - ntpPhaseStartMs >= 15000) {
+      // NTP failed: restore the RTC-derived time plus the time spent trying.
+      if (ntpSavedT > ac::EPOCH_MIN_SET) setUtc(ntpSavedT + (int64_t)((millis() - ntpPhaseStartMs) / 1000));
+      finishNtp(false);
+    }
+  }
+}
+static bool startSyncSaved() {
+  String ss = prefs.getString("ssid", ""), pp = prefs.getString("wpass", "");
+  return startNtp(ss.c_str(), pp.c_str());
 }
 
 // ---------------------------------------------------------------- UI state
@@ -309,7 +410,9 @@ static int inLen = 0;
 static char lastList[20][4];
 static char lastListName[20][36];
 static int listCount = 0, listExtra = 0;
+static char extraSeen[60][4]; static int extraSeenCount = 0;   // codes beyond the list, so duplicates are not counted twice
 static bool showList = false;
+static int listPage = 0;                   // TFT results page (5 per page + MORE cell when > 6 matches)
 static char statusMsg[40] = "";
 static uint32_t statusUntil = 0;
 static int64_t lastDrawn = -1;
@@ -391,16 +494,30 @@ static void drawInput() {
   tft.setTextColor(TFT_WHITE, 0x0841);
   tft.drawString(s, 14, Y_IN + 15);
 }
+// Draw with the current font/datum/colour, truncating with "..." to fit maxW pixels
+// instead of spilling over neighbouring UI.
+static void drawFitted(const char *s, int x, int y, int maxW) {
+  if (tft.textWidth(s) <= maxW) { tft.drawString(s, x, y); return; }
+  char buf[96]; strncpy(buf, s, sizeof buf - 1); buf[sizeof buf - 1] = 0;
+  size_t len = strlen(buf);
+  while (len > 4) {
+    buf[--len] = 0;
+    char tmp[100]; snprintf(tmp, sizeof tmp, "%s...", buf);
+    if (tft.textWidth(tmp) <= maxW) { tft.drawString(tmp, x, y); return; }
+  }
+  tft.drawString("...", x, y);
+}
 static void drawStatus() {
   tft.fillRect(244, Y_IN, 236, 30, BG);               // always clear the area (no stray marks)
   if (!statusUntil || !statusMsg[0]) return;
   tft.setTextFont(2); tft.setTextSize(1); tft.setTextDatum(ML_DATUM); tft.setTextPadding(0);
   tft.setTextColor(TFT_RED, BG);
-  tft.drawString(statusMsg, 244, Y_IN + 15);
+  drawFitted(statusMsg, 244, Y_IN + 15, 232);
 }
 static void setStatus(const char *m, uint32_t ms) {
   strncpy(statusMsg, m, sizeof statusMsg - 1); statusMsg[sizeof statusMsg - 1] = 0;
-  statusUntil = millis() + ms; drawStatus();
+  statusUntil = millis() + ms;
+  if (!phoneScreen) drawStatus();   // never paint over the phone screen; web state still carries it
 }
 
 // ---- header + panels ----
@@ -415,12 +532,12 @@ static void drawSrc() {                              // small tag, top right: wh
 static void drawHeader() {
   tft.fillRect(0, 0, 480, 38, BG);
   tft.setTextFont(2); tft.setTextSize(1); tft.setTextDatum(TL_DATUM); tft.setTextPadding(0);
-  if (!haveCur) { tft.setTextColor(TFT_LIGHTGREY, BG); tft.drawString("Type an airport code or a city", 6, Y_HDR1); drawSrc(); return; }
+  if (!haveCur) { tft.setTextColor(TFT_LIGHTGREY, BG); tft.drawString(sdReady ? "Type an airport code or a city" : "No SD card - UTC clock only", 6, Y_HDR1); drawSrc(); return; }
   char l1[80], l2[80];
   snprintf(l1, sizeof l1, "%s  %s  %s", cur.iata, cur.icao[0] ? cur.icao : "----", cur.name);
   snprintf(l2, sizeof l2, "%s, %s    %s", cur.city, cur.cc, cur.tz);
-  tft.setTextColor(TFT_WHITE, BG);     tft.drawString(l1, 6, Y_HDR1);
-  tft.setTextColor(TFT_LIGHTGREY, BG); tft.drawString(l2, 6, Y_HDR2);
+  tft.setTextColor(TFT_WHITE, BG);     drawFitted(l1, 6, Y_HDR1, 368);   // leave room for the source tag
+  tft.setTextColor(TFT_LIGHTGREY, BG); drawFitted(l2, 6, Y_HDR2, 468);
   drawSrc();
 }
 static void clearMain() { tft.fillRect(0, 38, 480, Y_IN - 38, BG); }
@@ -446,21 +563,30 @@ static void drawTimePanel(int x, int64_t t, int32_t off, uint16_t color) {
 }
 static void drawClocks(int64_t t) {
   tft.setTextFont(2); tft.setTextSize(1); tft.setTextPadding(0);
-  if (!clockIsSet()) {
+  if (t <= ac::EPOCH_MIN_SET) {
     tft.setTextDatum(TL_DATUM); tft.setTextColor(TFT_RED, BG); tft.setTextPadding(400);
     tft.drawString("UTC not set. Tap PHONE, then Time and Wi-Fi", 6, 60); tft.setTextPadding(0);
     return;
   }
-  if (!haveCur || !zoneReady) return;
+  if (!haveCur || !zoneReady) {
+    // UTC needs no zone file: keep showing it instead of blanking both panels.
+    tft.setTextDatum(TL_DATUM); tft.setTextColor(TFT_WHITE, BG); tft.setTextPadding(0);
+    tft.drawString("UTC", 254, Y_LBL);
+    tft.setTextDatum(TR_DATUM); tft.setTextColor(TFT_LIGHTGREY, BG); tft.setTextPadding(0);
+    tft.drawString("Zulu", 474, Y_LBL);
+    drawTimePanel(240, t, 0, C_UTC);
+    return;
+  }
   Local L;
   if (!ac::zoneLookup(zone, t, L)) return;
-  char off[8]; ac::fmtOffset(off, L.off);
+  char off[12]; ac::fmtOffset(off, L.off);
   tft.setTextFont(2); tft.setTextSize(1);
   tft.setTextDatum(TL_DATUM); tft.setTextColor(TFT_WHITE, BG); tft.setTextPadding(0);
   tft.drawString("LOCAL", 6, Y_LBL);
   tft.drawString("UTC", 254, Y_LBL);
-  char info[40]; snprintf(info, sizeof info, "%s  UTC%s%s", L.abbr, off, L.dst ? "  DST" : "");
-  tft.setTextDatum(TR_DATUM); tft.setTextColor(L.dst ? TFT_ORANGE : TFT_LIGHTGREY, BG); tft.setTextPadding(170);
+  // "TZ!" = past the end of the zone file's transition table, so DST may be wrong.
+  char info[48]; snprintf(info, sizeof info, "%s  UTC%s%s%s", L.abbr, off, L.dst ? "  DST" : "", L.beyondTable ? "  TZ!" : "");
+  tft.setTextDatum(TR_DATUM); tft.setTextColor((L.dst || L.beyondTable) ? TFT_ORANGE : TFT_LIGHTGREY, BG); tft.setTextPadding(170);
   tft.drawString(info, 226, Y_LBL);
   tft.setTextColor(TFT_LIGHTGREY, BG);
   tft.drawString("Zulu", 474, Y_LBL);
@@ -474,13 +600,25 @@ static void drawList() {
   setDisplay();
   tft.fillRect(0, 38, 480, Y_IN - 38, BG);
   tft.setTextFont(2); tft.setTextSize(1); tft.setTextDatum(ML_DATUM); tft.setTextPadding(0);
-  int n = listCount < 6 ? listCount : 6;
+  bool paged = listCount > 6;
+  int pages = paged ? (listCount + 4) / 5 : 1;
+  if (listPage >= pages) listPage = 0;
+  int start = paged ? listPage * 5 : 0;
+  int n = listCount - start; if (n > (paged ? 5 : 6)) n = paged ? 5 : 6;
   for (int i = 0; i < n; i++) {
     int x = (i % 2) * 240 + 3, y = LIST_Y + (i / 2) * LIST_ROW;
     tft.fillRoundRect(x, y, 234, LIST_ROW - 3, 5, C_KEY);
     tft.drawRoundRect(x, y, 234, LIST_ROW - 3, 5, C_OUT);
-    char s[48]; snprintf(s, sizeof s, "%s  %.24s", lastList[i], lastListName[i]);
+    char s[48]; snprintf(s, sizeof s, "%s  %.24s", lastList[start + i], lastListName[start + i]);
     tft.setTextColor(TFT_WHITE, C_KEY);
+    drawFitted(s, x + 8, y + (LIST_ROW - 3) / 2, 218);
+  }
+  if (paged) {                                     // sixth cell cycles pages, wrapping to the first
+    int x = 243, y = LIST_Y + 2 * LIST_ROW;
+    tft.fillRoundRect(x, y, 234, LIST_ROW - 3, 5, C_MODE);
+    tft.drawRoundRect(x, y, 234, LIST_ROW - 3, 5, C_OUT);
+    char s[32]; snprintf(s, sizeof s, "MORE  %d/%d  >", listPage + 1, pages);
+    tft.setTextColor(TFT_WHITE, C_MODE);
     tft.drawString(s, x + 8, y + (LIST_ROW - 3) / 2);
   }
 }
@@ -502,6 +640,7 @@ static void loadUser() {
   Serial.printf("[USER] %d airports, %d names from %s\n", udb.nrec, udb.nalias, p);
 }
 static bool appendUser(const char *line) {
+  if (!sdReady) return false;
   char p[48]; userPath(p, sizeof p, "user.csv");
   File f = SD.open(p, FILE_APPEND);
   if (!f) return false;
@@ -528,7 +667,7 @@ static void selectRec(const ac::Rec &r) {
   cur = r;
   haveCur = true; showList = false;
   zoneReady = loadZone(cur.tz);
-  prefs.putString("last", cur.iata);
+  if (prefs.getString("last", "") != cur.iata) prefs.putString("last", cur.iata);   // avoid an NVS write per tap
   Serial.printf("[SEL] %s %s %s (%s) zone %s\n", cur.iata, cur.icao, cur.name, cur.city, cur.tz);
   inLen = 0; input[0] = 0;
   clearMain(); drawHeader(); drawInput();
@@ -539,6 +678,7 @@ static void selectRec(const ac::Rec &r) {
 static bool fetchByCode(const char *code, size_t len, ac::Rec &out) {
   int ui = (len == 3) ? udb.findIata(code) : udb.findIcao(code);
   if (ui >= 0) { out = udb.rec[ui]; return true; }
+  if (!sdReady) return false;
   char rec[REC_LEN + 1];
   bool ok = (len == 3) ? ac::findExact(rdIata, nIata, OFF_IATA, code, 3, rec)
                        : ac::findExact(rdIcao, nIcao, OFF_ICAO, code, 4, rec);
@@ -556,7 +696,9 @@ static bool lookupCode(const char *code, size_t len) {
 }
 static void addListCode(const char *code) {
   for (int k = 0; k < listCount; k++) if (!strcmp(lastList[k], code)) return;
-  if (listCount < 20) strcpy(lastList[listCount++], code); else listExtra++;
+  for (int k = 0; k < extraSeenCount; k++) if (!strcmp(extraSeen[k], code)) return;
+  if (listCount < 20) strcpy(lastList[listCount++], code);
+  else { if (extraSeenCount < 60) strcpy(extraSeen[extraSeenCount++], code); listExtra++; }
 }
 static void doCode() {
   if (inLen != 3 && inLen != 4) { setStatus("Code = 3 letters (IATA) or 4 (ICAO)", 3000); return; }
@@ -566,14 +708,14 @@ static void doName() {
   char key[64]; size_t kl = ac::normalizeKey(input, key, sizeof key);
   if (kl == 0) { setStatus("Type a city or airport name", 2500); return; }
   if (kl > KEY_W) kl = KEY_W;
-  listCount = 0; listExtra = 0;
+  listCount = 0; listExtra = 0; extraSeenCount = 0; listPage = 0;
   char ucodes[40][4];
   int nu = udb.match(key, kl, ucodes, 40);
   for (int i = 0; i < nu; i++) addListCode(ucodes[i]);
   char buf[IDX_LEN + 1];
   uint32_t i = ac::lowerBound(rdName, nNames, key, kl, buf);
   for (; i < nNames; i++) {
-    rdName(i, buf);
+    if (!rdName(i, buf)) break;   // SD read failed: stop rather than match stale bytes
     if (memcmp(buf, key, kl) != 0) break;
     char code[4]; memcpy(code, buf + KEY_W, 3); code[3] = 0;
     addListCode(code);
@@ -586,7 +728,13 @@ static void doName() {
   }
   showList = true; drawList();
   int total = listCount + listExtra;
-  if (total > 6) { char m[40]; snprintf(m, sizeof m, "%d matches - type more", total); setStatus(m, 6000); }
+  if (total > 6) {
+    char m[48];
+    if (listCount > 6 && listExtra > 0) snprintf(m, sizeof m, "%d matches - tap MORE, or type more", total);
+    else if (listCount > 6) snprintf(m, sizeof m, "%d matches - tap MORE", total);
+    else snprintf(m, sizeof m, "%d matches - type more", total);
+    setStatus(m, 6000);
+  }
   Serial.printf("[SEARCH] \"%s\": %d matches\n", input, total);
 }
 static void doEnter() {                                // ENTER: a 3 or 4 character entry is tried as a code first
@@ -609,21 +757,31 @@ static void runTouchCalibration() {
   tft.setTouchCalibrate(touchCal);
   setDisplay();
   prefs.putBytes("touchcal", touchCal, sizeof(touchCal));
-  prefs.putUChar("calrot", DISPLAY_ROTATION);
+  prefs.putULong("calkey", CAL_KEY); prefs.remove("calrot");
   Serial.println("[TOUCH] calibration saved");
 }
 static void setupTouch() {
   int32_t tx, ty;
   bool forced = tft.getTouch(&tx, &ty);
-  bool calOk = prefs.getBytesLength("touchcal") == sizeof(touchCal) && prefs.getUChar("calrot", 255) == DISPLAY_ROTATION;
+  bool calOk = prefs.getBytesLength("touchcal") == sizeof(touchCal) && prefs.getULong("calkey", 0) == (uint32_t)CAL_KEY;
   if (!forced && calOk) {
     prefs.getBytes("touchcal", touchCal, sizeof(touchCal));
     tft.setTouchCalibrate(touchCal);
     setDisplay();
-  } else {
-    while (tft.getTouch(&tx, &ty)) delay(20);
-    runTouchCalibration();
+    return;
   }
+  // Wait for the finger to lift, but do not hang forever on a stuck/noisy touch:
+  // after 10 s, fall back to the saved calibration if there is one.
+  uint32_t t0 = millis();
+  while (tft.getTouch(&tx, &ty) && millis() - t0 < 10000) delay(20);
+  if (tft.getTouch(&tx, &ty) && calOk) {
+    Serial.println("[TOUCH] still pressed after 10 s - using saved calibration");
+    prefs.getBytes("touchcal", touchCal, sizeof(touchCal));
+    tft.setTouchCalibrate(touchCal);
+    setDisplay();
+    return;
+  }
+  runTouchCalibration();
 }
 static bool pollTap(int &x, int &y) {
   if ((uint32_t)(millis() - lastTouchPoll) < 25UL) return false;
@@ -650,13 +808,20 @@ static void pressKey(char c) {
 }
 static void handleTap(int x, int y) {
   if (phoneScreen) {                                   // any tap closes the phone screen; STOP also ends the link
-    if (y >= 276 && x < 160) apStop();
+    if (y >= 276 && x < 160 && !ntpBusy) apStop();   // stopping the link mid-sync would kill the STA connection
     phoneScreen = false; drawAll(); lastDrawn = -1;
     return;
   }
   if (showList && y >= LIST_Y && y < Y_IN - 4) {
-    int idx = ((y - LIST_Y) / LIST_ROW) * 2 + (x >= 240 ? 1 : 0);
-    if (idx < listCount && idx < 6) { lookupCode(lastList[idx], 3); return; }
+    int slot = ((y - LIST_Y) / LIST_ROW) * 2 + (x >= 240 ? 1 : 0);
+    if (listCount > 6 && slot == 5) {              // MORE cell: next page, wrapping
+      int pages = (listCount + 4) / 5;
+      listPage = (listPage + 1) % pages;
+      drawList();
+      return;
+    }
+    int idx = (listCount > 6 ? listPage * 5 : 0) + slot;
+    if (slot < 6 && idx < listCount) { lookupCode(lastList[idx], 3); return; }
   }
   for (int i = 0; i < nk; i++) {
     if (x >= kx[i] && x < kx[i] + kw[i] && y >= ky[i] && y < ky[i] + kh[i]) {
@@ -694,19 +859,31 @@ static void hitAp() {
   if (!phoneSeen) { phoneSeen = true; if (clockIsSet()) prefs.putULong("lastphone", (uint32_t)utcNow()); }
 }
 static void leavePhoneScreen() { if (phoneScreen) { phoneScreen = false; drawAll(); lastDrawn = -1; } }
+// Mutating web handlers refuse while ntpBusy, so the async sync cannot be
+// re-entered by a time/entry/wifi change halfway through.
+static bool rejectIfSyncing() {
+  if (!ntpBusy) return false;
+  sendMsg(false, "Time sync in progress - try again in a few seconds");
+  return true;
+}
 
 static String stateJson() {
   struct timeval tv; gettimeofday(&tv, nullptr);
   String o; o.reserve(1800); o += '{';
-  jInt(o, "utcms", (long long)tv.tv_sec * 1000LL + tv.tv_usec / 1000);
-  jInt(o, "set", clockIsSet() ? 1 : 0);
+  int64_t dn = displayNow();   // RTC estimate while NTP is in flight, real clock otherwise
+  jInt(o, "utcms", (long long)dn * 1000LL + (ntpBusy ? 0 : tv.tv_usec / 1000));
+  jInt(o, "set", dn > ac::EPOCH_MIN_SET ? 1 : 0);
+  jInt(o, "syncing", ntpBusy ? 1 : 0);
   jInt(o, "have", haveCur ? 1 : 0);
+  jInt(o, "zone", (haveCur && zoneReady) ? 1 : 0);   // page must not show local=UTC when this is 0
   if (haveCur) {
     jStr(o, "iata", cur.iata); jStr(o, "icao", cur.icao); jStr(o, "name", cur.name);
     jStr(o, "city", cur.city); jStr(o, "cc", cur.cc); jStr(o, "tz", cur.tz);
     Local L;
-    if (zoneReady && ac::zoneLookup(zone, tv.tv_sec, L)) { jInt(o, "off", L.off); jInt(o, "dst", L.dst ? 1 : 0); jStr(o, "abbr", L.abbr); }
-    else { jInt(o, "off", 0); jInt(o, "dst", 0); jStr(o, "abbr", "?"); }
+    if (zoneReady && ac::zoneLookup(zone, tv.tv_sec, L)) {
+      jInt(o, "off", L.off); jInt(o, "dst", L.dst ? 1 : 0); jStr(o, "abbr", L.abbr);
+      jInt(o, "beyond", L.beyondTable ? 1 : 0);   // past the zone table: DST may be wrong
+    } else { jInt(o, "off", 0); jInt(o, "dst", 0); jStr(o, "abbr", "?"); jInt(o, "beyond", 0); }
   }
   jStr(o, "src", timeSrc);
   jStr(o, "input", input);
@@ -726,7 +903,7 @@ static void copyArg(char *dst, size_t cap, const char *name) { String s = server
 static void hPage()  { hitAp(); server.send_P(200, "text/html", WEB_PAGE); }
 static void hState() { hitAp(); sendJson(stateJson()); }
 static void hInput() {
-  hitAp(); leavePhoneScreen();
+  hitAp(); if (rejectIfSyncing()) return; leavePhoneScreen();
   String t = server.arg("text"); t.toUpperCase();
   int n = 0;
   for (size_t i = 0; i < t.length() && n < 20; i++) { char c = t[i]; if (c >= 32 && c < 127) input[n++] = c; }
@@ -734,7 +911,9 @@ static void hInput() {
   sendMsg(true, "ok");
 }
 static void hAction() {
-  hitAp(); leavePhoneScreen();
+  hitAp();
+  if (ntpBusy) { sendJson(stateJson()); return; }   // page expects state, not a msg
+  leavePhoneScreen();
   String a = server.arg("a");
   if (a == "code") doCode();
   else if (a == "name") doName();
@@ -754,7 +933,8 @@ static void hLookup() {
   } else sendJson("{\"ok\":0}");
 }
 static void hEntry() {
-  hitAp();
+  hitAp(); if (rejectIfSyncing()) return;
+  if (!sdReady) { sendMsg(false, "No SD card in the clock, so entries cannot be saved"); return; }
   String si = server.arg("iata"), sc = server.arg("icao"), scc = server.arg("cc"), stz = server.arg("tz"), scy = server.arg("city"), snm = server.arg("name");
   si.trim(); sc.trim(); scc.trim(); stz.trim(); scy.trim(); snm.trim();
   const char *err = ac::checkRawLens(si.c_str(), sc.c_str(), scc.c_str(), stz.c_str(), scy.c_str(), snm.c_str());
@@ -766,8 +946,11 @@ static void hEntry() {
     err = ac::validateRec(r);
   }
   if (!err) { String p = String(base) + "/zones/" + r.tz; if (!SD.exists(p)) err = "That time zone is not on the SD card - pick one from the list"; }
-  if (!err && !udb.putRec(r)) err = "The list of your own entries is full";
+  if (!err && !udb.canPutRec(r)) err = "The list of your own entries is full";
+  // Write to the SD card first, then commit to RAM, so a failed write changes nothing
+  // and retrying cannot leave a live-but-unsaved entry (or append a duplicate).
   if (!err) { char line[200]; ac::formatRecLine(r, line, sizeof line); if (!appendUser(line)) err = "Could not write to the SD card"; }
+  if (!err && !udb.putRec(r)) err = "Saved to the SD card, but the in-memory list is full - restart the clock";
   if (err) { sendMsg(false, err); return; }
   leavePhoneScreen();
   if (server.arg("select") == "1") selectRec(r);
@@ -775,15 +958,18 @@ static void hEntry() {
   sendMsg(true, "Saved. It is now on the clock.");
 }
 static void hAlias() {
-  hitAp();
+  hitAp(); if (rejectIfSyncing()) return;
+  if (!sdReady) { sendMsg(false, "No SD card in the clock, so entries cannot be saved"); return; }
   String k = server.arg("key"), ia = server.arg("iata"); k.trim(); ia.trim(); ia.toUpperCase();
   Rec r;
   if (ia.length() != 3 || !fetchByCode(ia.c_str(), 3, r)) { sendMsg(false, "That IATA code is not on this clock"); return; }
   char norm[40]; ac::normTrim(k.c_str(), norm, sizeof norm);
   if (strlen(norm) < 2) { sendMsg(false, "The search name is too short"); return; }
-  if (!udb.putAlias(k.c_str(), ia.c_str())) { sendMsg(false, "Could not add that name (list full?)"); return; }
+  if (!udb.canPutAlias(k.c_str(), ia.c_str())) { sendMsg(false, "Could not add that name (list full?)"); return; }
+  // SD first, then RAM (see hEntry).
   char line[100]; ac::formatAliasLine(norm, ia.c_str(), line, sizeof line);
   if (!appendUser(line)) { sendMsg(false, "Could not write to the SD card"); return; }
+  if (!udb.putAlias(k.c_str(), ia.c_str())) { sendMsg(false, "Saved to the SD card, but the in-memory list is full - restart the clock"); return; }
   sendMsg(true, "Added. Searching for that name now finds this airport.");
 }
 static void walkZones(const String &dir, const String &prefix, String &out) {
@@ -795,7 +981,7 @@ static void walkZones(const String &dir, const String &prefix, String &out) {
     bool isDir = e.isDirectory(); e.close();
     if (n.length() && n[0] != '.') {
       if (isDir) walkZones(dir + "/" + n, prefix + n + "/", out);
-      else { if (out.length() > 1) out += ','; out += '"'; out += prefix; out += n; out += '"'; }
+      else { if (out.length() > 1) out += ','; out += '"'; jEsc(out, (prefix + n).c_str()); out += '"'; }
     }
     e = d.openNextFile();
   }
@@ -803,11 +989,18 @@ static void walkZones(const String &dir, const String &prefix, String &out) {
 }
 static void hZones() {
   hitAp();
-  if (zonesJson.length() < 3) { zonesJson = "["; walkZones(String(base) + "/zones", "", zonesJson); zonesJson += "]"; }
+  static uint32_t zonesBuiltMs = 0;
+  // Rebuild at most once a minute, so zone files changed on the card show up
+  // without a reboot, but repeated page loads do not re-walk the directory.
+  if (zonesJson.length() < 3 || millis() - zonesBuiltMs > 60000UL) {
+    zonesJson = "["; walkZones(String(base) + "/zones", "", zonesJson); zonesJson += "]";
+    zonesBuiltMs = millis();
+  }
   sendJson(zonesJson);
 }
 static void hInfo() {
   hitAp();
+  if (rtcPresent) { int64_t rt; bool osf; rtcValid = rtcGet(rt, osf) && !osf && rt > ac::EPOCH_MIN_SET; }
   String o = "{";
   jStr(o, "src", timeSrc); jStr(o, "tzdata", metaTz); jStr(o, "built", metaBuilt); jStr(o, "ver", SW_VERSION);
   jStr(o, "apssid", apSsid);
@@ -819,38 +1012,56 @@ static void hInfo() {
   o += "\"x\":0}";
   sendJson(o);
 }
+// Async scan: the handler never blocks the loop for the seconds a scan takes.
+// First call starts it and answers {"scanning":1}; the page polls until it gets a list.
+static uint32_t scanStartMs = 0;
 static void hScan() {
-  hitAp();
-  int n = WiFi.scanNetworks();
+  hitAp(); if (rejectIfSyncing()) return;
+  if (!scanRunning) {
+    WiFi.scanDelete();
+    int r = WiFi.scanNetworks(true);          // async
+    if (r == WIFI_SCAN_FAILED) { sendJson("[]"); return; }
+    scanRunning = true; scanStartMs = millis();
+    sendJson("{\"scanning\":1}");
+    return;
+  }
+  int n = WiFi.scanComplete();
+  if (n == WIFI_SCAN_RUNNING && millis() - scanStartMs < 15000) { sendJson("{\"scanning\":1}"); return; }
+  scanRunning = false;
   String o = "["; int c = 0;
   for (int i = 0; i < n && c < 15; i++) {
-    String s = WiFi.SSID(i); if (!s.length()) continue;
+    String ss = WiFi.SSID(i); if (!ss.length()) continue;
     if (c) o += ',';
-    o += "[\""; jEsc(o, s.c_str()); o += "\","; o += WiFi.RSSI(i); o += "]"; c++;
+    o += "[\""; jEsc(o, ss.c_str()); o += "\","; o += WiFi.RSSI(i); o += "]"; c++;
   }
   o += "]";
   WiFi.scanDelete();
   sendJson(o);
 }
 static void hWifi() {
-  hitAp();
+  hitAp(); if (rejectIfSyncing()) return;
   String s = server.arg("ssid"), p = server.arg("pass"); s.trim();
   if (!s.length()) { sendMsg(false, "Type or pick a network name first"); return; }
+  if (s.length() > 32) { sendMsg(false, "That network name is too long (32 max)"); return; }
+  if (p.length() > 63 || (p.length() > 0 && p.length() < 8)) { sendMsg(false, "Wi-Fi password must be 8-63 characters (or empty for an open network)"); return; }
   if (p.length() || s != prefs.getString("ssid", "")) prefs.putString("wpass", p);
   prefs.putString("ssid", s);
-  if (server.arg("sync") == "1") { wantNtp = true; sendMsg(true, "Saved. Syncing now - the page may pause for about 20 seconds."); }
+  if (server.arg("sync") == "1") { wantNtp = true; sendMsg(true, "Saved. Syncing now - the clock may show unset for a few seconds."); }
   else sendMsg(true, "Saved.");
 }
 static void hSetTime() {
-  hitAp();
-  long long e = atoll(server.arg("epoch").c_str());
-  if (e > 1700000000LL && e < 4102444800LL) { setUtc(e); rtcStore("PHN"); lastDrawn = -1; sendMsg(true, rtcPresent ? "Clock set from this phone and saved in the battery clock." : "Clock set from this phone (no battery clock found)."); }
+  hitAp(); if (rejectIfSyncing()) return;
+  String a = server.arg("epoch");
+  char *end = nullptr;
+  long long e = strtoll(a.c_str(), &end, 10);
+  bool ok = end != a.c_str() && end && *end == 0 && e > ac::EPOCH_MIN_SET && e <= ac::EPOCH_MAX_RTC;
+  if (ok) { setUtc(e); rtcStore("PHN"); lastDrawn = -1; sendMsg(true, rtcPresent ? "Clock set from this phone and saved in the battery clock." : "Clock set from this phone (no battery clock found)."); }
   else sendMsg(false, "The phone sent an invalid time");
 }
 static void hRedirect() { server.sendHeader("Location", "http://192.168.4.1/", true); server.send(302, "text/plain", ""); }
 
-static void apStart() {
-  if (apOn) return;
+static bool apStart() {
+  if (apOn) return true;
   uint8_t mac[6]; WiFi.macAddress(mac);
   snprintf(apSsid, sizeof apSsid, "AirportClock-%02X%02X", mac[4], mac[5]);
   String pw = prefs.getString("appass", "");
@@ -862,7 +1073,11 @@ static void apStart() {
   }
   strncpy(apPass, pw.c_str(), sizeof apPass - 1); apPass[sizeof apPass - 1] = 0;
   WiFi.mode(WIFI_AP_STA);
-  WiFi.softAP(apSsid, apPass);
+  if (!WiFi.softAP(apSsid, apPass)) {
+    Serial.println("[WEB] softAP failed to start");
+    WiFi.mode(WIFI_OFF);
+    return false;
+  }
   delay(150);
   dns.start(53, "*", WiFi.softAPIP());
   if (!routesDone) {
@@ -884,9 +1099,11 @@ static void apStart() {
   server.begin();
   apOn = true; phoneSeen = false; apLastHit = millis(); srcDirty = true;
   Serial.printf("[WEB] network \"%s\" password %s page http://%s/\n", apSsid, apPass, WiFi.softAPIP().toString().c_str());
+  return true;
 }
 static void apStop() {
   if (!apOn) return;
+  scanRunning = false;
   server.stop(); dns.stop();
   WiFi.softAPdisconnect(true); WiFi.mode(WIFI_OFF);
   apOn = false; srcDirty = true;
@@ -916,7 +1133,13 @@ static void drawPhoneScreen() {
 #endif
 }
 static void phoneToggle() {
-  if (!apOn) apStart();
+  if (ntpBusy && !apOn) { setStatus("Time sync in progress", 3000); return; }
+  if (!apOn && !apStart()) {
+    phoneScreen = false;
+    drawAll(); lastDrawn = -1;
+    setStatus("Phone link failed to start", 4000);
+    return;
+  }
   phoneScreen = true;
   drawPhoneScreen();
 }
@@ -928,20 +1151,28 @@ static void handleLine(String cmd) {
   String low = cmd; low.toLowerCase();
   if (low == "k") {
     Serial.println("[TOUCH] rebooting into calibration...");
-    prefs.remove("calrot");
+    prefs.remove("calkey"); prefs.remove("calrot");
     delay(100);
     ESP.restart();
     return;
   }
-  if (low == "utc") { char u[24]; int w = ac::fmtDateTime(u, utcNow(), 0); Serial.printf("UTC %s %s\n", u, WDAY[w]); return; }
+  if (low == "utc") { char u[24]; int w = ac::fmtDateTime(u, displayNow(), 0); Serial.printf("UTC %s %s%s\n", u, WDAY[w], ntpBusy ? " (syncing)" : ""); return; }
   if (low == "phone") { phoneToggle(); return; }
   if (low == "rtc") { rtcReport(); return; }
-  if (low == "rtcset") { if (clockIsSet()) rtcStore("MAN"); else Serial.println("system clock not set yet"); return; }
-  if (low == "rtcsync") { Serial.println(rtcSyncSystem() ? "[RTC] system clock re-aligned to RTC" : "[RTC] could not sync"); setTimeSrc("RTC"); lastDrawn = -1; return; }
-  if (low == "ntp") { syncSaved(); setDisplay(); lastDrawn = -1; return; }
+  if (low == "rtcset") { if (ntpBusy) Serial.println("time sync in progress"); else if (clockIsSet()) rtcStore("MAN"); else Serial.println("system clock not set yet"); return; }
+  if (low == "rtcsync") { if (ntpBusy) { Serial.println("time sync in progress"); return; } bool ok = rtcSyncSystem(); Serial.println(ok ? "[RTC] system clock re-aligned to RTC" : "[RTC] could not sync"); if (ok) { setTimeSrc("RTC"); lastDrawn = -1; } return; }
+  if (low == "ntp") { Serial.println(startSyncSaved() ? "[NTP] sync started" : "[NTP] could not start (already syncing, or no network saved)"); return; }
   if (low.startsWith("set ")) {
-    int y, mo, d, h, mi, s;
-    if (sscanf(cmd.c_str() + 4, "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &mi, &s) == 6) { setUtc(ac::epochFromCivil(y, mo, d, h, mi, s)); rtcStore("MAN"); lastDrawn = -1; }
+    if (ntpBusy) { Serial.println("time sync in progress - try again in a few seconds"); return; }
+    int y, mo, d, h, mi, s, used = 0;
+    const char *arg = cmd.c_str() + 4;
+    bool parsed = sscanf(arg, "%d-%d-%d %d:%d:%d%n", &y, &mo, &d, &h, &mi, &s, &used) == 6 && arg[used] == 0;
+    bool valid = parsed && ac::validCivil(y, mo, d, h, mi, s);
+    int64_t e = valid ? ac::epochFromCivil(y, mo, d, h, mi, s) : 0;
+    if (valid && e > ac::EPOCH_MIN_SET && e <= ac::EPOCH_MAX_RTC) {
+      setUtc(e); rtcStore("MAN"); lastDrawn = -1;
+      Serial.println("[TIME] set from serial (UTC)");
+    } else Serial.println("[TIME] not set: use a real UTC date/time, e.g. set 2026-12-25 14:30:00 (years 2024-2099)");
     return;
   }
   strncpy(input, cmd.c_str(), 20); input[20] = 0; inLen = strlen(input);
@@ -959,6 +1190,44 @@ static void splash(const char *l1, const char *l2) {
   tft.setTextFont(2); tft.setTextColor(TFT_LIGHTGREY, BG); tft.drawString(l2, 240, 170);
 }
 
+// Degraded mode: no SD card (or it was pulled) still leaves a working UTC/RTC
+// clock with phone time-setting and Wi-Fi sync. serviceSD() probes a live card
+// once a minute and retries a missing one every 30 s, so inserting a card
+// recovers full airport data without a reboot.
+static void sdLost() {
+  if (fIata) fIata.close(); if (fIcao) fIcao.close(); if (fNames) fNames.close();
+  SD.end();
+  sdReady = false; nIata = nIcao = nNames = 0;
+  zonesJson = "";
+  strcpy(metaTz, "?"); strcpy(metaBuilt, "?");
+  Serial.println("[SD] card lost - continuing as a UTC clock");
+  if (!phoneScreen) drawHeader();
+  lastDrawn = -1;
+  setStatus("SD card lost - UTC only", 6000);
+}
+static void serviceSD() {
+  static uint32_t lastSdCheck = millis();
+  if (sdReady) {
+    if (millis() - lastSdCheck < 60000UL) return;
+    lastSdCheck = millis();
+    char buf[REC_LEN + 1];
+    if (!rdIata(0, buf)) sdLost();
+    return;
+  }
+  if (millis() - lastSdCheck < 30000UL) return;
+  lastSdCheck = millis();
+  if (!initSD()) return;
+  loadUser(); readMeta(); zonesJson = "";
+  Serial.println("[SD] card found - airport data restored");
+  if (!haveCur) {
+    String last = prefs.getString("last", "");
+    if (last.length() == 3 && fetchByCode(last.c_str(), 3, cur)) { haveCur = true; zoneReady = loadZone(cur.tz); }
+  }
+  if (!phoneScreen) drawAll();
+  lastDrawn = -1;
+  setStatus("SD card found", 4000);
+}
+
 void setup() {
   Serial.begin(115200);
   pinMode(TFT_CS_PIN, OUTPUT);   digitalWrite(TFT_CS_PIN, HIGH);
@@ -973,18 +1242,21 @@ void setup() {
   prefs.begin("aclock", false);
   setupTouch();
 
-  while (!initSD()) {
+  for (int attempt = 0; attempt < 3 && !initSD(); attempt++) {
     splash("SD card problem", "Check the card and its 'ac' folder. Retrying...");
-    delay(4000);
+    delay(3000);
+  }
+  if (!sdReady) {                                  // degraded: UTC/RTC clock, phone link and Wi-Fi sync still work
+    splash("No SD card", "Continuing as a UTC clock. Insert a card any time.");
+    delay(2500);
   }
   setDisplay();
 
   rtcInit();                                       // DS3231 on SDA 25 / SCL 26; sets the clock if it holds a valid time
 
-  loadUser();                                      // your own entries (user.csv) and the data build info
-  readMeta();
-  if (!clockIsSet()) {                             // no valid RTC time: try the saved Wi-Fi once
-    if (prefs.getString("ssid", "").length()) { splash("Setting the time", "Wi-Fi + NTP, one moment..."); syncSaved(); }
+  if (sdReady) { loadUser(); readMeta(); }         // your own entries (user.csv) and the data build info
+  if (!clockIsSet()) {                             // no valid RTC time: try the saved Wi-Fi once (async)
+    if (prefs.getString("ssid", "").length()) startSyncSaved();
   }
 
   tft.setTextFont(7); tft.setTextSize(1);
@@ -996,6 +1268,8 @@ void setup() {
   
   if (last.length() == 3 && fetchByCode(last.c_str(), 3, cur)) { haveCur = true; zoneReady = loadZone(cur.tz); }
   drawAll();
+  if (ntpBusy) setStatus("Syncing time...", 40000);
+  else if (!sdReady) setStatus("SD card not found - UTC only", 8000);
 }
 
 void loop() {
@@ -1011,25 +1285,38 @@ void loop() {
   if (apOn) {
     dns.processNextRequest();
     server.handleClient();
-    if (!phoneScreen && millis() - apLastHit > 600000UL) { apStop(); drawKeypad(); Serial.println("[WEB] idle - phone link closed"); }
+    if (!phoneScreen && !ntpBusy && millis() - apLastHit > 600000UL) { apStop(); drawKeypad(); Serial.println("[WEB] idle - phone link closed"); }
   }
   if (wantNtp) {
-    wantNtp = false; phoneScreen = false;
-    splash("Setting the time", "Wi-Fi + NTP, one moment...");
-    bool ok = syncSaved();
-    drawAll(); lastDrawn = -1;
-    setStatus(ok ? "Time synced" : "Time sync failed", 4000);
+    wantNtp = false;
+    if (startSyncSaved()) setStatus("Syncing time...", 40000);
+    else setStatus("Time sync failed", 4000);
   }
+  serviceNtp();
+  if (ntpResultPending) {
+    ntpResultPending = false;
+    lastDrawn = -1;
+    setStatus(ntpResultOk ? "Time synced" : "Time sync failed", 4000);
+  }
+  serviceSD();
 
-  static uint32_t lastRtcCheck = 0;
-  if (rtcPresent && rtcValid && millis() - lastRtcCheck > 600000UL) {      // every 10 min: pull the ESP32 clock back to the RTC
+  serviceRtcStore();
+  static uint32_t lastRtcCheck = millis();
+  if (rtcPresent && !ntpBusy && millis() - lastRtcCheck > 600000UL) {      // every 10 min: check drift against the RTC
     lastRtcCheck = millis();
     int64_t rt; bool of;
-    if (rtcGet(rt, of) && !of && rt != utcNow()) { if (rtcSyncSystem()) lastDrawn = -1; }
+    bool got = rtcGet(rt, of);
+    rtcValid = got && !of && rt > ac::EPOCH_MIN_SET;
+    // Only re-align (which blocks up to ~1.2 s waiting for the RTC tick) when the
+    // drift is actually worth correcting, not for a 1 s phase difference.
+    if (rtcValid && clockIsSet()) {
+      int64_t drift = utcNow() - rt; if (drift < 0) drift = -drift;
+      if (drift > 2 && rtcSyncSystem()) lastDrawn = -1;
+    }
   }
   if (srcDirty) { srcDirty = false; if (!phoneScreen) drawSrc(); }
 
-  int64_t t = utcNow();
+  int64_t t = displayNow();
   if (!showList && !phoneScreen && t != lastDrawn) { lastDrawn = t; drawClocks(t); }
   if (statusUntil && (int32_t)(millis() - statusUntil) > 0) { statusUntil = 0; if (!phoneScreen) drawStatus(); }
 }

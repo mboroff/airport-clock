@@ -5,6 +5,7 @@
 //   A,IATA,ICAO,CC,TZ,CITY,NAME      an airport (new, or a replacement for an existing code)
 //   N,KEY,IATA                       an extra search name ("windy city" -> ORD)
 #pragma once
+#include <cstdio>   // snprintf (formatRecLine / formatAliasLine); do not rely on the includer
 #include "ac_core.h"
 
 namespace ac {
@@ -13,20 +14,33 @@ static const int MAX_USER = 120;
 
 inline bool isAlnumUpper(char c) { return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'); }
 inline void upperInPlace(char *s) { for (; *s; ++s) if (*s >= 'a' && *s <= 'z') *s -= 32; }
+// NOTE: truncates silently. Callers handling untrusted input must check lengths first
+// (checkRawLens for a Rec, an explicit strlen check for a code) or an over-long field
+// becomes a different, valid-looking value instead of an error.
 inline void copyField(char *dst, size_t cap, const char *src) {
   size_t n = strlen(src); if (n >= cap) n = cap - 1;
   memcpy(dst, src, n); dst[n] = 0;
 }
-// Make text safe for the data file and the display: no commas/quotes/control or non-ASCII, single spaces, trimmed.
+// Make text safe for the data file and the display: no commas/quotes/control characters,
+// single spaces, trimmed. Accented Latin letters fold to their ASCII base, case preserved
+// ("Zürich" -> "Zurich", "Straße" -> "Strasse"), so the TFT, the phone page and user.csv
+// all agree; any other non-ASCII character becomes a single '?', not one per UTF-8 byte.
+// In place is safe: a folded form is never longer than the UTF-8 bytes it came from.
 inline void cleanText(char *s) {
   char *w = s; bool sp = false;
-  for (char *r = s; *r; ++r) {
-    unsigned char c = (unsigned char)*r;
-    if (c >= 128) c = '?';
-    if (c == ',' || c == '"' || c < 32) c = ' ';
-    if (c == ' ') { sp = true; continue; }
+  auto emit = [&](char c) {
+    if (c == ',' || c == '"' || c < 32 || c == 127) c = ' ';
+    if (c == ' ') { sp = true; return; }
     if (sp && w != s) *w++ = ' ';
-    sp = false; *w++ = (char)c;
+    sp = false; *w++ = c;
+  };
+  for (char *r = s; *r;) {
+    uint32_t cp; int adv = utf8Decode(r, cp); r += adv;
+    if (cp < 128) { emit((char)cp); continue; }
+    char folded[3]; int flen = foldLatin(cp, folded);
+    if (flen == 0) continue;                       // combining mark
+    if (flen < 0) { emit('?'); continue; }
+    for (int i = 0; i < flen; i++) emit(folded[i]);
   }
   *w = 0;
 }
@@ -65,15 +79,28 @@ inline const char *validateRec(Rec &r) {
   return nullptr;
 }
 // Does 'needle' (already normalised, may end in a space) match at the start of any word of 'hay' (normalised)?
+// A trailing space in the needle means "whole word": "new " matches "new town" and also a
+// haystack that ends with the exact word "new" (stored text is trimmed, so there is no
+// trailing space to compare against). Without this, searching "new " missed a city
+// actually called New, and "windy " missed an alias stored as exactly "windy".
 inline bool wordPrefixMatch(const char *hay, const char *needle, size_t nl) {
   if (nl == 0) return false;
+  bool wholeWord = needle[nl - 1] == ' ';
   for (const char *p = hay; *p;) {
     if (strncmp(p, needle, nl) == 0) return true;
     const char *sp = strchr(p, ' ');
+    size_t wlen = sp ? (size_t)(sp - p) : strlen(p);
+    if (wholeWord && wlen == nl - 1 && strncmp(p, needle, nl - 1) == 0) return true;
     if (!sp) break;
     p = sp + 1;
   }
   return false;
+}
+// Same whole-word rule for an alias key, which is matched from its start only.
+inline bool aliasPrefixMatch(const char *key, const char *needle, size_t nl) {
+  if (nl == 0) return false;
+  if (strncmp(key, needle, nl) == 0) return true;
+  return needle[nl - 1] == ' ' && strlen(key) == nl - 1 && strncmp(key, needle, nl - 1) == 0;
 }
 inline void normTrim(const char *in, char *out, size_t cap) {
   size_t n = normalizeKey(in, out, cap);
@@ -88,26 +115,37 @@ struct UserDb {
 
   int findIata(const char *c) const { for (int i = 0; i < nrec; i++) if (!strcmp(rec[i].iata, c)) return i; return -1; }
   int findIcao(const char *c) const { for (int i = 0; i < nrec; i++) if (rec[i].icao[0] && !strcmp(rec[i].icao, c)) return i; return -1; }
+  // Would putRec / putAlias succeed? Lets a caller write to the SD card first and only
+  // commit to RAM once the write has succeeded, so RAM and user.csv cannot disagree.
+  bool canPutRec(const Rec &r) const { return findIata(r.iata) >= 0 || nrec < MAX_USER; }
+  bool canPutAlias(const char *keyText, const char *iata) const {
+    char k[KEY_W + 2]; normTrim(keyText, k, sizeof k);
+    if (strlen(k) < 2 || strlen(k) > KEY_W) return false;
+    if (strlen(iata) != 3) return false;
+    for (int i = 0; i < nalias; i++) if (!strcmp(alias[i].key, k) && !strcmp(alias[i].iata, iata)) return true;
+    return nalias < MAX_USER;
+  }
   bool putRec(const Rec &r) {
     int i = findIata(r.iata);
     if (i < 0) { if (nrec >= MAX_USER) return false; i = nrec++; }
     rec[i] = r; return true;
   }
   bool putAlias(const char *keyText, const char *iata) {
+    if (!canPutAlias(keyText, iata)) return false;
     char k[KEY_W + 2]; normTrim(keyText, k, sizeof k);
-    if (strlen(k) < 2 || strlen(k) > KEY_W) return false;
-    if (strlen(iata) != 3) return false;
     for (int i = 0; i < nalias; i++) if (!strcmp(alias[i].key, k) && !strcmp(alias[i].iata, iata)) return true;
-    if (nalias >= MAX_USER) return false;
     copyField(alias[nalias].key, sizeof alias[nalias].key, k);
     copyField(alias[nalias].iata, sizeof alias[nalias].iata, iata);
     nalias++; return true;
   }
   bool parseLine(const char *line) {
+    if (strlen(line) >= 220) return false;   // never parse a truncated line as if it were whole
     char buf[220]; copyField(buf, sizeof buf, line);
     char *tok[8]; int nt = 0; char *p = buf; tok[nt++] = p;
     while (*p && nt < 8) { if (*p == ',') { *p = 0; tok[nt++] = p + 1; } ++p; }
-    if (nt >= 7 && tok[0][0] == 'A' && !tok[0][1]) {
+    if (nt == 7 && tok[0][0] == 'A' && !tok[0][1]) {
+      // Reject over-long fields instead of truncating them into different, valid values.
+      if (checkRawLens(tok[1], tok[2], tok[3], tok[4], tok[5], tok[6])) return false;
       Rec r; memset(&r, 0, sizeof r);
       copyField(r.iata, sizeof r.iata, tok[1]); copyField(r.icao, sizeof r.icao, tok[2]);
       copyField(r.cc, sizeof r.cc, tok[3]);     copyField(r.tz, sizeof r.tz, tok[4]);
@@ -115,7 +153,10 @@ struct UserDb {
       if (validateRec(r)) return false;
       return putRec(r);
     }
-    if (nt >= 3 && tok[0][0] == 'N' && !tok[0][1]) { char ia[4]; copyField(ia, sizeof ia, tok[2]); upperInPlace(ia); return putAlias(tok[1], ia); }
+    if (nt == 3 && tok[0][0] == 'N' && !tok[0][1]) {
+      if (strlen(tok[2]) != 3) return false;
+      char ia[4]; copyField(ia, sizeof ia, tok[2]); upperInPlace(ia); return putAlias(tok[1], ia);
+    }
     return false;
   }
   // Codes of user airports whose city/name (word start) or alias begins with the normalised search text.
@@ -130,7 +171,7 @@ struct UserDb {
       if (!hit) { normTrim(rec[i].name, k, sizeof k); hit = wordPrefixMatch(k, needle, nl); }
       if (hit) add(rec[i].iata);
     }
-    for (int i = 0; i < nalias; i++) if (strncmp(alias[i].key, needle, nl) == 0 && nl > 0) add(alias[i].iata);
+    for (int i = 0; i < nalias; i++) if (aliasPrefixMatch(alias[i].key, needle, nl)) add(alias[i].iata);
     return n;
   }
 };
