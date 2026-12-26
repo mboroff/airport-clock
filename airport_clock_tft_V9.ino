@@ -1,5 +1,5 @@
-// airport_clock_tft_V2.ino
-// Airport Clock V2: 4.0" 480x320 ST7796S touch screen + DS3231 RTC + phone web interface.
+// airport_clock_tft_V9.ino
+// Airport Clock V9: 4.0" 480x320 ST7796S touch screen + DS3231 RTC + phone web interface.
 //
 // Type an airport code or a city on the touch keypad (or on your phone). The screen shows LOCAL and
 // UTC time side by side with the UTC offset and DST flag.
@@ -30,17 +30,18 @@
 #include "web_ui.h"
 // configTime() leaves the SNTP service running, re-syncing hourly on any later
 // Wi-Fi connection without updating the RTC or the time-source tag. We stop it
-// after each sync; the header name differs between ESP32 Arduino core versions.
-#if __has_include(<lwip/apps/sntp.h>)
-#include <lwip/apps/sntp.h>
-#define AC_HAVE_SNTP_STOP 1
-#elif __has_include(<esp_sntp.h>)
+// after each sync. Core 3.x must use esp_sntp_stop(): it takes the TCP/IP lock,
+// and calling lwIP's sntp_stop() directly asserts and reboots the board.
+#include <esp_idf_version.h>
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
 #include <esp_sntp.h>
 #define AC_HAVE_ESP_SNTP_STOP 1
+#else
+#include <lwip/apps/sntp.h>
 #endif
 
 #define ENABLE_QR 1        // draw a Wi-Fi QR code on the PHONE screen. If it will not compile, set this to 0.
-#define SW_VERSION "V2"
+#define SW_VERSION "V9"
 
 #define DISPLAY_ROTATION       1
 #define TOUCH_OFFSET_ROTATION  6   // 6 mirrors touch X-axis to match MADCTL_VAL 0xA8 (try 4 if Y is flipped)
@@ -347,10 +348,10 @@ static int64_t displayNow() {
   return utcNow();
 }
 static void stopSntp() {
-#if defined(AC_HAVE_SNTP_STOP)
-  if (sntp_enabled()) sntp_stop();
-#elif defined(AC_HAVE_ESP_SNTP_STOP)
+#if defined(AC_HAVE_ESP_SNTP_STOP)
   esp_sntp_stop();
+#else
+  if (sntp_enabled()) sntp_stop();
 #endif
 }
 static void finishNtp(bool ok) {
@@ -662,6 +663,7 @@ static void readMeta() {
 static void drawAll() {
   tft.fillScreen(BG);
   drawHeader(); drawKeypad(); drawInput(); drawStatus();
+  if (showList) drawList();   // a redraw must not leave the results invisible but tappable
 }
 static void selectRec(const ac::Rec &r) {
   cur = r;
@@ -720,7 +722,10 @@ static void doName() {
     char code[4]; memcpy(code, buf + KEY_W, 3); code[3] = 0;
     addListCode(code);
   }
-  if (listCount == 0) { setStatus("No match", 2500); return; }
+  if (listCount == 0) {
+    if (showList) { showList = false; clearMain(); lastDrawn = -1; }   // drop the old list so the clocks resume
+    setStatus("No match", 2500); return;
+  }
   if (listCount == 1 && listExtra == 0) { lookupCode(lastList[0], 3); return; }
   for (int k = 0; k < listCount; k++) {
     Rec r; lastListName[k][0] = 0;
@@ -846,8 +851,7 @@ static void jEsc(String &o, const char *s) {
     char c = *s;
     if (c == '"' || c == '\\') { o += '\\'; o += c; }
     else if ((uint8_t)c < 32) o += ' ';
-    else if ((uint8_t)c >= 128) o += '?';
-    else o += c;
+    else o += c;   // includes UTF-8 bytes, so Wi-Fi names survive the round trip
   }
 }
 static void jStr(String &o, const char *k, const char *v) { o += '"'; o += k; o += "\":\""; jEsc(o, v); o += "\","; }
@@ -880,7 +884,7 @@ static String stateJson() {
     jStr(o, "iata", cur.iata); jStr(o, "icao", cur.icao); jStr(o, "name", cur.name);
     jStr(o, "city", cur.city); jStr(o, "cc", cur.cc); jStr(o, "tz", cur.tz);
     Local L;
-    if (zoneReady && ac::zoneLookup(zone, tv.tv_sec, L)) {
+    if (zoneReady && ac::zoneLookup(zone, dn, L)) {
       jInt(o, "off", L.off); jInt(o, "dst", L.dst ? 1 : 0); jStr(o, "abbr", L.abbr);
       jInt(o, "beyond", L.beyondTable ? 1 : 0);   // past the zone table: DST may be wrong
     } else { jInt(o, "off", 0); jInt(o, "dst", 0); jStr(o, "abbr", "?"); jInt(o, "beyond", 0); }
@@ -1285,7 +1289,11 @@ void loop() {
   if (apOn) {
     dns.processNextRequest();
     server.handleClient();
-    if (!phoneScreen && !ntpBusy && millis() - apLastHit > 600000UL) { apStop(); drawKeypad(); Serial.println("[WEB] idle - phone link closed"); }
+    if (!ntpBusy && millis() - apLastHit > 600000UL) {
+      apStop();
+      if (phoneScreen) leavePhoneScreen(); else drawKeypad();
+      Serial.println("[WEB] idle - phone link closed");
+    }
   }
   if (wantNtp) {
     wantNtp = false;
