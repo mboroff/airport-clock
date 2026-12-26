@@ -4,8 +4,7 @@ A standalone desk clock that looks up an airport (IATA or ICAO code) or a city n
 the **local time and UTC side by side**, with correct time zone offsets and daylight saving time
 (DST). It runs without a network connection.
 
-> Status: working. The data builder runs on a Pi/Linux PC and is written to also run on Windows 11 and macOS (not yet
-> tried on real Windows or Mac hardware), and the ESP32 V9 firmware
+> Status: working. The data builder runs on a Pi/Linux PC and is written to also run on Windows 11 and macOS (tried on real Mac hardware), and the ESP32 V9 firmware
 > (`airport_clock_tft_V9`) runs on the hardware: touch keypad, DS3231 RTC, phone web page over the
 > clock's own Wi-Fi access point, and optional NTP sync through a saved home network.
 
